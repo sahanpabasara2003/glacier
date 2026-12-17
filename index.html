@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="si"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Water Factory Stock</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<style>
+:root{color-scheme:light;--bg:#eef5f8;--card:#fff;--ink:#0d2b45;--line:#c5d9e4;--accent:#0b6e99;--bad:#b42318}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#081a29;--card:#102a3f;--ink:#e6f2f8;--line:#28506b;--accent:#1787b8;--bad:#ff8a80}}
+body{background:var(--bg);color:var(--ink);font-family:system-ui,"Noto Sans Sinhala",sans-serif}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;overflow-x:auto}
+input,select{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px}
+.btn{border:1px solid var(--line);border-radius:8px;padding:8px 14px;font-weight:600}
+.on{background:var(--accent);border-color:var(--accent);color:#fff}
+table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px solid var(--line);text-align:right}
+td:first-child,th:first-child{text-align:left}.bad{color:var(--bad);font-weight:700}
+@media print{header,nav{display:none}}
+</style></head>
+<body class="max-w-5xl mx-auto p-3">
+<header class="flex flex-wrap gap-2 items-center justify-between mb-3">
+ <h1 class="text-2xl font-bold">Water Factory Stock</h1>
+ <div class="flex gap-2"><input id="pin" type="password" placeholder="PIN" class="w-24"><button class="btn" onclick="load()">Load / Refresh</button></div>
+</header>
+<details class="card mb-3"><summary class="font-bold">Settings / Setup</summary>
+ <div class="flex flex-wrap gap-2 my-2"><input id="url" class="grow" placeholder="Web app URL (/exec) මෙතන paste කරන්න"><button class="btn on" onclick="saveUrl()">Save URL</button></div>
+ <button class="btn" onclick="copyGs()">Apps Script code එක Copy කරන්න</button>
+ <textarea id="gsbox" class="w-full mt-2" rows="4" readonly style="background:var(--card)"></textarea></details>
+<p id="msg" role="status" class="card mb-3"></p>
+<nav id="nav" class="flex flex-wrap gap-2 mb-3"></nav>
+<main id="main" class="grid gap-3"></main>
+<script type="text/plain" id="gs">const KEY = '1234'; // ඔයාගේ PIN එකට වෙනස් කරන්න
+const HEAD = ['txId','date','saved_at','type','note','item','name','qty'];
+
+// එක පාරක් Run කරන්න: අවශ්‍ය sheets 3 හැදෙනවා (තිබෙන data මැකෙන්නේ නැහැ)
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  const get = n => ss.getSheetByName(n) || ss.insertSheet(n);
+  const log = get('Log');
+  log.getRange(1, 1, 1, HEAD.length).setValues([HEAD]).setFontWeight('bold');
+  log.setFrozenRows(1);
+  log.getRange('B:B').setNumberFormat('@');
+
+  get('Raw_Stock').getRange('A1').setFormula(
+    '=IFERROR(QUERY(Log!F:H,"select F,G,sum(H) where F is not null and not F starts with \'F_\' and F<>\'item\' group by F,G label sum(H) \'stock\'",0),"No data")');
+  get('Finished_Stock').getRange('A1').setFormula(
+    '=IFERROR(QUERY(Log!F:H,"select F,G,sum(H) where F starts with \'F_\' group by F,G label sum(H) \'bottles\'",0),"No data")');
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const b = JSON.parse(e.postData.contents);
+    if (b.key !== KEY) throw new Error('PIN වැරදියි');
+    const sh = SpreadsheetApp.getActive().getSheetByName('Log');
+    const data = sh.getDataRange().getValues().slice(1);
+    const total = (rows, item) => rows.reduce((t, r) => r[5] === item ? t + Number(r[7]) : t, 0);
+
+    if (b.action === 'save' && !data.some(r => r[0] === b.txId)) {
+      const safe = s => String(s).replace(/^[=+\-@]/, ' $&');
+      const now = new Date();
+      const rows = b.rows.map(r => {
+        const have = total(data, r.item);
+        const qty = b.type === 'COUNT' ? r.qty - have : r.qty;
+        if (b.type !== 'COUNT' && have + qty < 0) throw new Error('Stock මදි: ' + r.name + ' (ඉතුරු ' + have + ')');
+        return [b.txId, b.date, now, b.type, safe(b.note), r.item, r.name, qty];
+      });
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, HEAD.length).setValues(rows);
+    }
+
+    if (b.action === 'undo') {
+      const rest = data.filter(r => r[0] !== b.txId);
+      data.filter(r => r[0] === b.txId).forEach(r => {
+        if (total(rest, r[5]) < 0) throw new Error('මකන්න බැහැ, stock එක සෘණ වෙනවා: ' + r[6]);
+      });
+      for (let i = data.length - 1; i >= 0; i--) if (data[i][0] === b.txId) sh.deleteRow(i + 2);
+    }
+
+    SpreadsheetApp.flush();
+    const log = sh.getDataRange().getValues().slice(1).map(r => {
+      const o = {};
+      HEAD.forEach((h, i) => o[h] = r[i]);
+      return o;
+    });
+    return json({ ok: true, log: log });
+  } catch (err) {
+    return json({ ok: false, error: err.message });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function json(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+</script>
+<script>
+let API = '';
+try{API=localStorage.getItem('api')||''}catch(e){}
+
+const SIZES=[['500','500ml',24],['1000','1L',16],['1500','1.5L',12],['5000','5L',4],['19000','19L',1],['G500','Glass 500ml',12]];
+const BRANDS=[['PF','Pure Fresh'],['GL','Glacier']];
+const COLORS=[['BLUE','නිල්'],['RED','රතු'],['WHITE','සුදු']];
+const GROUPS=[['S','500ml-1.5L'],['5','5L'],['19','19L']];
+const capGroup=s=>s==='5000'?'5':s==='19000'?'19':'S';
+const ITEMS=[], add=(id,name,type,pack)=>ITEMS.push({id,name,type,pack});
+SIZES.forEach(([s,n])=>add('B_'+s,'Empty bottle '+n,'raw'));
+BRANDS.forEach(([b,bn])=>SIZES.forEach(([s,n])=>add(`L_${b}_${s}`,`Label ${bn} ${n}`,'raw')));
+GROUPS.forEach(([g,gn])=>COLORS.forEach(([c,cn])=>add(`C_${g}_${c}`,`මූඩි ${cn} ${gn}`,'raw')));
+add('C_ALU','මූඩි Aluminium (glass)','raw'); add('CRATE','Glass crate','raw'); add('POLY','Polythene roll','raw');
+BRANDS.forEach(([b,bn])=>SIZES.forEach(([s,n,p])=>add(`F_${b}_${s}`,`${bn} ${n}`,'fg',p)));
+const item=id=>ITEMS.find(i=>i.id===id);
+
+const TABS={HOME:'Dashboard',RECEIVE:'Raw material IN',PRODUCTION:'Production IN',DELIVERY:'Delivery OUT',USAGE:'පාවිච්චිය / හානි',COUNT:'ගණන් හැදීම',LOG:'History'};
+let log=[], tab='HOME', txId=newId(), busy=false, loaded=false;
+function newId(){return 't'+Date.now()+Math.floor(Math.random()*1000)}
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
+const stock=id=>log.reduce((t,r)=>r.item===id?t+Number(r.qty):t,0);
+const num=n=>n.toLocaleString('en-US');
+const packs=(i,q)=>`${num(Math.floor(q/i.pack))} pack`+(q%i.pack?` + ${q%i.pack} bottle`:'');
+const say=(t,bad)=>{$('msg').textContent=t;$('msg').className='card mb-3'+(bad?' bad':'')};
+
+async function call(body){
+  const r=await fetch(API,{method:'POST',body:JSON.stringify({...body,key:$('pin').value})});
+  const d=await r.json(); if(!d.ok) throw Error(d.error); log=d.log; loaded=true;
+}
+async function load(){
+  if(!API) return say('Demo mode: API URL නැති නිසා data save වෙන්නේ නැහැ. Page එක වැහුවොත් මැකෙනවා.',true);
+  say('Loading...');
+  try{await call({action:'load'});say('Sheet එකෙන් data ගත්තා.');render()}
+  catch(e){say('Load වුණේ නැහැ: '+e.message,true)}
+}
+
+function render(){
+  $('nav').innerHTML=Object.entries(TABS).map(([k,v])=>`<button class="btn ${k===tab?'on':''}" onclick="go('${k}')">${v}</button>`).join('');
+  $('main').innerHTML=tab==='HOME'?home():tab==='LOG'?history():form();
+  if(tab==='LOG') showLog();
+}
+function go(t){tab=t;txId=newId();render()}
+
+function home(){
+  const fg=SIZES.map(([s,n])=>`<tr><td>${n}</td>${BRANDS.map(([b])=>{const i=item(`F_${b}_${s}`);return `<td>${packs(i,stock(i.id))}</td>`}).join('')}</tr>`).join('');
+  const raw=ITEMS.filter(i=>i.type==='raw').map(i=>{const q=stock(i.id),low=q<(i.id==='POLY'?5:i.id==='CRATE'?50:1000);return `<tr><td>${i.name}</td><td class="${low?'bad':''}">${num(q)}${low?' (අඩුයි)':''}</td></tr>`}).join('');
+  return `<section class="card"><h2 class="text-lg font-bold">Finished goods ඉතුරු</h2><table><tr><th>Size</th><th>Pure Fresh</th><th>Glacier</th></tr>${fg}</table></section>
+  <section class="card"><h2 class="text-lg font-bold">Raw material ඉතුරු</h2><table>${raw}</table></section>`;
+}
+
+function form(){
+  const prod=tab==='PRODUCTION', del=tab==='DELIVERY';
+  const list=ITEMS.filter(i=>tab==='RECEIVE'?i.type==='raw':prod||del?i.type==='fg':true);
+  const unit=i=>del?`packs (ඉතුරු ${packs(i,stock(i.id))})`:prod||i.type==='fg'?'bottles':i.id==='POLY'?'rolls':'ගාන';
+  const cap=i=>prod&&!i.id.endsWith('G500')?`<select data-cap="${i.id}" aria-label="මූඩි පාට">${COLORS.map(([c,n])=>`<option value="${c}">${n} මූඩි</option>`).join('')}</select>`:'';
+  return `<section class="card"><div class="flex flex-wrap gap-2 mb-3"><input type="date" id="date" value="${today()}"><input id="note" class="grow" placeholder="${del?'ලොරි අංකය / Customer':'Note'}"></div>
+  ${tab==='COUNT'?'<p class="mb-2">අතින් ගණන් කළ ඇත්ත ගාන දාන්න. හිස් ඒවා වෙනස් වෙන්නේ නැහැ. පළමු දවසේ opening stock දාන්නත් මේක පාවිච්චි කරන්න.</p>':''}
+  <div class="grid sm:grid-cols-2 gap-x-6">${list.map(i=>`<div class="flex flex-wrap items-center gap-2 py-1"><label class="grow" for="q_${i.id}">${i.name}<br><small>${unit(i)}</small></label>${cap(i)}<input class="w-28" type="number" min="0" step="1" inputmode="numeric" id="q_${i.id}" data-id="${i.id}"></div>`).join('')}</div>
+  <button id="save" class="btn on mt-3 w-full" onclick="save()">Save ${TABS[tab]}</button></section>`;
+}
+
+function build(){
+  const m={}, put=(id,q)=>m[id]=(m[id]||0)+q;
+  for(const el of document.querySelectorAll('[data-id]')){
+    if(el.value==='') continue;
+    const n=Number(el.value), i=item(el.dataset.id);
+    if(!Number.isInteger(n)||n<0) throw Error(i.name+': පූර්ණ සංඛ්‍යාවක් දාන්න');
+    if(tab==='COUNT'){m[i.id]=n;continue}
+    if(!n) continue;
+    if(tab==='RECEIVE') put(i.id,n);
+    if(tab==='USAGE') put(i.id,-n);
+    if(tab==='DELIVERY') put(i.id,-n*i.pack);
+    if(tab==='PRODUCTION'){
+      const [,b,s]=i.id.split('_');
+      put(i.id,n); put('B_'+s,-n); put(`L_${b}_${s}`,-n);
+      if(s==='G500'){
+        put('C_ALU',-n);
+        const have=ITEMS.filter(x=>x.id.startsWith('F_')&&x.id===i.id).reduce((t,x)=>t+stock(x.id),0);
+        put('CRATE',-(Math.floor((have+n)/12)-Math.floor(have/12)));
+      } else put(`C_${capGroup(s)}_${document.querySelector(`[data-cap="${i.id}"]`).value}`,-n);
+    }
+  }
+  return Object.entries(m).map(([id,qty])=>({item:id,name:item(id).name,qty}));
+}
+
+async function save(){
+  if(busy) return;
+  try{
+    if(!loaded) throw Error('මුලින් PIN දාලා Load කරන්න');
+    const rows=build(); if(!rows.length) throw Error('ගානක් දාන්න');
+    if(!confirm(TABS[tab]+' save කරන්නද?')) return;
+    const body={action:'save',txId,type:tab,date:$('date').value||today(),note:$('note').value,rows};
+    busy=true; $('save').disabled=true; say('Saving...');
+    if(API) await call(body);
+    else{
+      const next=rows.map(r=>({...body,...r,qty:tab==='COUNT'?r.qty-stock(r.item):r.qty}));
+      const short=next.filter(r=>tab!=='COUNT'&&stock(r.item)+r.qty<0);
+      if(short.length) throw Error('Stock මදි: '+short.map(r=>r.name).join(', '));
+      log=log.concat(next);
+    }
+    say('Save වුණා.'); txId=newId(); render();
+  }catch(e){say(e.message,true); if($('save')) $('save').disabled=false}
+  busy=false;
+}
+
+function history(){
+  return `<section class="card"><div class="flex gap-2 mb-2"><input type="date" id="day" value="${today()}" onchange="showLog()"><button class="btn" onclick="print()">Print</button></div><div id="list"></div></section>`;
+}
+function showLog(){
+  const g={}; log.filter(r=>r.date===$('day').value).forEach(r=>(g[r.txId]=g[r.txId]||[]).push(r));
+  $('list').innerHTML=Object.entries(g).reverse().map(([id,rs])=>`<div class="mb-4"><b>${TABS[rs[0].type]}</b> ${esc(rs[0].note)} <button class="btn" onclick="undo('${esc(id)}')">Delete</button><table>${rs.map(r=>`<tr><td>${esc(r.name)}</td><td>${r.qty>0?'+':''}${num(Number(r.qty))}</td></tr>`).join('')}</table></div>`).join('')||'මේ දවසට records නැහැ.';
+}
+async function undo(id){
+  if(busy||!confirm('මේ record එක මකන්නද?')) return;
+  busy=true;
+  try{
+    if(API) await call({action:'undo',txId:id});
+    else{
+      const rest=log.filter(r=>r.txId!==id);
+      const bad=log.filter(r=>r.txId===id&&rest.reduce((t,x)=>x.item===r.item?t+x.qty:t,0)<0);
+      if(bad.length) throw Error('මකන්න බැහැ, stock එක සෘණ වෙනවා');
+      log=rest;
+    }
+    say('මැකුවා.'); render();
+  }catch(e){say(e.message,true)}
+  busy=false;
+}
+function saveUrl(){
+  const u=$('url').value.trim();
+  if(u&&!(u.startsWith('https://script.google.com/')&&u.endsWith('/exec'))) return say('URL එක වැරදියි. /exec වලින් ඉවර වෙන Web app URL එක දාන්න.',true);
+  API=u; log=[]; loaded=!u;
+  try{localStorage.setItem('api',u);say('URL save වුණා. PIN දාලා Load කරන්න.')}catch(e){say('මේ browser එකේ URL එක මතක තියාගන්න බැහැ.',true)}
+  render();
+}
+function copyGs(){
+  $('gsbox').select();
+  navigator.clipboard.writeText($('gsbox').value).then(()=>say('Code එක copy වුණා.'),()=>say('Box එකේ code එක Ctrl+C කරන්න.',true));
+}
+$('url').value=API; $('gsbox').value=$('gs').textContent; loaded=!API;
+render(); load();
+</script></body></html>
